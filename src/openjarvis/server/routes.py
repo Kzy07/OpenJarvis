@@ -8,10 +8,12 @@ import threading
 import uuid
 import weakref
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message, Role, ToolCall
@@ -33,6 +35,48 @@ from openjarvis.server.models import (
 router = APIRouter()
 
 
+class UserInstructions(BaseModel):
+    text: str = Field(max_length=4000)
+
+
+def _user_instructions_path(request: Request) -> Path:
+    config = request.app.state.config
+    return Path(config.memory_files.user_path).expanduser()
+
+
+@router.get("/v1/user-instructions", response_model=UserInstructions)
+def read_user_instructions(request: Request) -> UserInstructions:
+    try:
+        text = _user_instructions_path(request).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        text = ""
+    return UserInstructions(text=text[:4000])
+
+
+@router.put("/v1/user-instructions", response_model=UserInstructions)
+def save_user_instructions(body: UserInstructions, request: Request) -> UserInstructions:
+    import os
+    from tempfile import NamedTemporaryFile
+
+    path = _user_instructions_path(request)
+    temporary = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(body.text)
+        os.replace(temporary, path)
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
+    agent = getattr(request.app.state, "agent", None)
+    builder = getattr(agent, "_prompt_builder", None)
+    if builder is not None:
+        builder.invalidate()
+    return body
+
+
 def _to_messages(chat_messages) -> list[Message]:
     """Convert Pydantic ChatMessage objects to core Message objects."""
     messages = []
@@ -42,6 +86,7 @@ def _to_messages(chat_messages) -> list[Message]:
             Message(
                 role=role,
                 content=m.content or "",
+                images=m.images,
                 name=m.name,
                 tool_calls=[
                     ToolCall(
@@ -161,8 +206,38 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     engine = request.app.state.engine
     agent = getattr(request.app.state, "agent", None)
     model = request_body.model
+    # Never answer with less than intelligence.max_tokens from config.toml,
+    # whatever the interface window sends (its own setting resets to 4096).
+    config_max = getattr(
+        getattr(getattr(request.app.state, "config", None), "intelligence", None),
+        "max_tokens",
+        0,
+    ) or 0
+    if request_body.max_tokens < config_max:
+        request_body.max_tokens = config_max
+    if request_body.local_attachments or any(m.images for m in request_body.messages):
+        if not request_body.stream or request_body.tools:
+            raise HTTPException(400, "Le chat avec pièces jointes utilise les réponses en continu.")
+        images = [image for msg in request_body.messages for image in (msg.images or [])]
+        if len(images) > 4 or any(len(image) > 4_200_000 for image in images):
+            raise HTTPException(413, "Les images jointes sont trop volumineuses.")
+        from openjarvis.engine.ollama import OllamaEngine
+
+        allowed_models = {"qwen3.5:2b", "orcarouter/Qwen3.8-27B-Uncensored:latest"}
+        configured = getattr(request.app.state, "model", "")
+        local_model = model if model in allowed_models else configured
+        if local_model not in allowed_models:
+            local_model = "qwen3.5:2b"
+        return await _handle_stream(
+            OllamaEngine(host="http://127.0.0.1:11434"),
+            local_model,
+            request_body,
+            app_config=getattr(request.app.state, "config", None),
+        )
     use_server_agent = (
         agent is not None
+        and _engine_key_for_model(engine, model) not in {"nim", "litellm"}
+        and not _uses_direct_cloud_router(engine, model)
         and not request_body.tools
         and (not request_body.stream or bool(getattr(agent, "_tools", None)))
     )
@@ -1364,6 +1439,189 @@ async def reload_cloud_engine(request: Request):
         request.app.state.engine_name = "multi"
 
     return {"status": "ok", "message": "Cloud engine reloaded"}
+
+
+def _launch_ollama() -> str:
+    """Launch the local Ollama runtime as a detached process.
+
+    Prefers the Windows tray app ``ollama app.exe`` (the normal install), then
+    falls back to ``ollama serve`` from PATH. Detached so it outlives the
+    request that started it. Returns a human-readable step description.
+    """
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    if sys.platform == "win32":
+        # Prefer the bare server ("ollama serve") over the tray app: the server
+        # never self-updates, whereas the tray downloads and installs updates
+        # (which is what kept breaking this setup). Hidden, detached window.
+        ollama_dir = os.path.join(
+            os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama"
+        )
+        serve_exe = os.path.join(ollama_dir, "ollama.exe")
+        flags = (
+            0x00000008  # DETACHED_PROCESS
+            | 0x00000200  # CREATE_NEW_PROCESS_GROUP
+            | 0x08000000  # CREATE_NO_WINDOW
+        )
+        exe = serve_exe if os.path.isfile(serve_exe) else shutil.which("ollama")
+        if exe:
+            subprocess.Popen([exe, "serve"], creationflags=flags, close_fds=True)
+            return "Lancement de « ollama serve » (serveur seul, sans tray)"
+        # Last resort: the tray app (will self-update).
+        tray = os.path.join(ollama_dir, "ollama app.exe")
+        if os.path.isfile(tray):
+            subprocess.Popen(
+                [tray],
+                creationflags=0x00000008 | 0x00000200,
+                close_fds=True,
+            )
+            return "Lancement de l'application Ollama (barre des tâches)"
+        raise HTTPException(
+            status_code=500,
+            detail="Ollama introuvable (ni « ollama.exe », ni l'app de la barre des tâches).",
+        )
+
+    cli = shutil.which("ollama")
+    if not cli:
+        raise HTTPException(
+            status_code=500, detail="Commande « ollama » introuvable dans le PATH."
+        )
+    subprocess.Popen([cli, "serve"], close_fds=True, start_new_session=True)
+    return "Lancement de « ollama serve »"
+
+
+@router.post("/v1/engine/restart-ollama")
+async def restart_ollama_engine(request: Request):
+    """Relaunch the local Ollama runtime and re-attach it as the active engine.
+
+    Fixes the recurring "OpenJarvis en vrac" failure where Ollama has died — or
+    was down when the server started, forcing a cloud/nim fallback. Launches
+    Ollama when its API is unreachable, waits for it, then (re)inserts a fresh
+    Ollama engine into the running ``MultiEngine`` so local models serve again
+    without a full app restart.
+    """
+    import httpx as _httpx
+
+    config = request.app.state.config
+    host = (
+        getattr(getattr(config, "engine", None), "ollama_host", None)
+        or "http://127.0.0.1:11434"
+    )
+    steps: list[str] = []
+
+    async def _ollama_version(timeout: float = 3.0) -> str | None:
+        try:
+            async with _httpx.AsyncClient(base_url=host, timeout=timeout) as client:
+                resp = await client.get("/api/version")
+            resp.raise_for_status()
+            return resp.json().get("version", "unknown")
+        except Exception:
+            return None
+
+    version = await _ollama_version()
+    if version is None:
+        steps.append(_launch_ollama())
+        for _ in range(30):  # wait up to ~60s for the API to answer
+            await asyncio.sleep(2)
+            version = await _ollama_version()
+            if version is not None:
+                break
+        if version is None:
+            raise HTTPException(
+                status_code=504,
+                detail="Ollama n'a pas répondu dans les 60 s après son lancement.",
+            )
+        steps.append(f"Ollama démarré (version {version})")
+    else:
+        steps.append(f"Ollama déjà actif (version {version})")
+
+    # (Re)build the Ollama engine and attach it to the running MultiEngine so a
+    # prior cloud/nim fallback is replaced without restarting the whole app.
+    try:
+        from openjarvis.engine._discovery import get_engine
+        from openjarvis.engine.multi import MultiEngine
+
+        built = get_engine(config, engine_key="ollama")
+        if built is None:
+            raise HTTPException(
+                status_code=502,
+                detail="Ollama répond mais aucun moteur Ollama utilisable n'a pu être construit.",
+            )
+        _, ollama_engine = built
+
+        outer = request.app.state.engine
+        inner = getattr(outer, "_inner", outer)
+        if isinstance(inner, MultiEngine):
+            new_engines = [(k, e) for k, e in inner._engines if k != "ollama"]
+            new_engines.insert(0, ("ollama", ollama_engine))
+            inner._engines = new_engines
+            inner._refresh_map()
+        else:
+            engine_name = getattr(request.app.state, "engine_name", "local")
+            new_multi = MultiEngine([("ollama", ollama_engine), (engine_name, inner)])
+            if hasattr(outer, "_inner"):
+                outer._inner = new_multi
+            else:
+                request.app.state.engine = new_multi
+        request.app.state.engine_name = "multi"
+        steps.append("Moteur Ollama ré-attaché (engine : multi)")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Ollama est actif mais le ré-attachement du moteur a échoué : {exc}",
+        )
+
+    return {
+        "status": "ok",
+        "ollama_version": version,
+        "engine": "multi",
+        "steps": steps,
+    }
+
+
+@router.post("/v1/engine/stop-ollama")
+async def stop_ollama_engine(request: Request):
+    """Stop the local Ollama runtime and free its VRAM.
+
+    Terminates the tray app, the server and any ``llama-server`` worker. Useful
+    to reclaim the GPU (e.g. for gaming) or to clear a wedged/zombie
+    ``llama-server`` holding VRAM. The engine can be brought back any time with
+    POST ``/v1/engine/restart-ollama``.
+    """
+    import subprocess
+    import sys
+
+    steps: list[str] = []
+    names = ["ollama app.exe", "ollama.exe", "llama-server.exe"]
+    if sys.platform == "win32":
+        for name in names:
+            try:
+                proc = subprocess.run(
+                    ["taskkill", "/IM", name, "/F", "/T"],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if proc.returncode == 0:
+                    steps.append(f"Arrêté : {name}")
+            except Exception as exc:
+                logger.warning("Failed to stop %s: %s", name, exc)
+    else:
+        for name in ["ollama", "llama-server"]:
+            try:
+                subprocess.run(["pkill", "-f", name], capture_output=True, timeout=20)
+                steps.append(f"Arrêté : {name}")
+            except Exception as exc:
+                logger.warning("Failed to stop %s: %s", name, exc)
+
+    if not steps:
+        steps.append("Aucun processus Ollama en cours (déjà arrêté)")
+    return {"status": "ok", "steps": steps}
 
 
 @router.get("/v1/savings")

@@ -1,3 +1,4 @@
+import { UserInstructionsSettings } from '../components/UserInstructionsSettings';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Palette,
@@ -33,6 +34,9 @@ import {
   fetchToolCredentialStatus,
   saveToolCredentials,
   deleteToolCredential,
+  restartOllama,
+  stopOllama,
+  fetchServerInfo,
   isTauri,
   type InferenceSource,
   type MemoryStats,
@@ -293,6 +297,9 @@ export function SettingsPage() {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const conversations = useAppStore((s) => s.conversations);
   const serverInfo = useAppStore((s) => s.serverInfo);
+  const setServerInfo = useAppStore((s) => s.setServerInfo);
+  const [ollamaBusy, setOllamaBusy] = useState<null | 'start' | 'stop'>(null);
+  const [ollamaMsg, setOllamaMsg] = useState('');
   const [healthy, setHealthy] = useState<boolean | null>(null);
   const [speechBackendAvailable, setSpeechBackendAvailable] = useState<boolean | null>(null);
   const [ttsBackend, setTtsBackend] = useState<{ available: boolean; backend?: string; voice_id?: string } | null>(null);
@@ -365,6 +372,44 @@ export function SettingsPage() {
       setSrcMsg(e?.message ?? 'Failed to save.');
     }
   }, [srcKind, customHost, customModel, customEngine, customKey]);
+
+  const refreshConnection = useCallback(async () => {
+    const ok = await checkHealth().catch(() => false);
+    setHealthy(ok);
+    try {
+      setServerInfo(await fetchServerInfo());
+    } catch {
+      /* leave previous serverInfo on failure */
+    }
+  }, [setServerInfo]);
+
+  const handleStartOllama = useCallback(async () => {
+    setOllamaBusy('start');
+    setOllamaMsg('Démarrage d\u2019Ollama… (jusqu\u2019à ~1 min)');
+    try {
+      const r = await restartOllama();
+      setOllamaMsg(`Ollama actif (v${r.ollama_version ?? '?'}) — moteur : ${r.engine ?? 'multi'}`);
+    } catch (e: any) {
+      setOllamaMsg(e?.message ?? 'Échec du démarrage d\u2019Ollama.');
+    } finally {
+      setOllamaBusy(null);
+      void refreshConnection();
+    }
+  }, [refreshConnection]);
+
+  const handleStopOllama = useCallback(async () => {
+    setOllamaBusy('stop');
+    setOllamaMsg('Arrêt d\u2019Ollama…');
+    try {
+      const r = await stopOllama();
+      setOllamaMsg(r.steps?.join(' · ') ?? 'Ollama arrêté.');
+    } catch (e: any) {
+      setOllamaMsg(e?.message ?? 'Échec de l\u2019arrêt d\u2019Ollama.');
+    } finally {
+      setOllamaBusy(null);
+      void refreshConnection();
+    }
+  }, [refreshConnection]);
 
   const refreshMemoryStatus = useCallback(async () => {
     const requestId = ++memoryRequestId.current;
@@ -558,6 +603,27 @@ export function SettingsPage() {
                 </span>
               </div>
             </SettingRow>
+            <SettingRow label="Moteur Ollama" description={ollamaMsg || 'Démarrer, relancer ou arrêter Ollama (libère la VRAM)'}>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={handleStartOllama}
+                  disabled={ollamaBusy !== null}
+                  className="flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer disabled:opacity-50 disabled:cursor-default"
+                  style={{ background: 'var(--color-accent, var(--color-bg-tertiary))', color: 'var(--color-text)', border: '1px solid var(--color-border)' }}
+                >
+                  <RefreshCw size={14} className={ollamaBusy === 'start' ? 'animate-spin' : ''} />
+                  {ollamaBusy === 'start' ? 'Démarrage…' : 'Démarrer / Relancer'}
+                </button>
+                <button
+                  onClick={handleStopOllama}
+                  disabled={ollamaBusy !== null}
+                  className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer disabled:opacity-50 disabled:cursor-default"
+                  style={{ background: 'var(--color-bg-secondary)', color: 'var(--color-error, var(--color-text))', border: '1px solid var(--color-border)' }}
+                >
+                  {ollamaBusy === 'stop' ? 'Arrêt…' : 'Arrêter'}
+                </button>
+              </div>
+            </SettingRow>
             <SettingRow label="API URL" description="Set if backend runs on a different port or host">
               <input
                 type="text"
@@ -686,6 +752,9 @@ export function SettingsPage() {
             </SettingRow>
           </Section>
 
+          <Section title="Consignes permanentes">
+            <UserInstructionsSettings />
+          </Section>
           {/* Memory */}
           <Section title="Memory">
             <MemoryStatusRow status={memoryStatus} onRetry={() => { void refreshMemoryStatus(); }} />

@@ -276,6 +276,44 @@ export async function fetchServerInfo(): Promise<ServerInfo> {
   return res.json();
 }
 
+export interface RestartOllamaResult {
+  status: string;
+  ollama_version?: string;
+  engine?: string;
+  steps?: string[];
+}
+
+export async function restartOllama(): Promise<RestartOllamaResult> {
+  // Can take up to ~60s while Ollama launches and warms up, so no short timeout.
+  const res = await apiFetch(`/v1/engine/restart-ollama`, { method: 'POST' });
+  if (!res.ok) {
+    let detail = `${res.status}`;
+    try {
+      const body = await res.json();
+      if (body?.detail) detail = body.detail;
+    } catch {
+      /* ignore non-JSON error bodies */
+    }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+export async function stopOllama(): Promise<RestartOllamaResult> {
+  const res = await apiFetch(`/v1/engine/stop-ollama`, { method: 'POST' });
+  if (!res.ok) {
+    let detail = `${res.status}`;
+    try {
+      const body = await res.json();
+      if (body?.detail) detail = body.detail;
+    } catch {
+      /* ignore non-JSON error bodies */
+    }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
 export async function checkHealth(): Promise<boolean> {
   if (isTauri()) {
     try {

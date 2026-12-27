@@ -32,16 +32,78 @@ def test_qwen_tool_call_block_becomes_a_call():
     assert found.content == ""
 
 
-def test_invalid_json_for_known_tool_is_reported_broken():
-    # The real case: an unescaped """docstring""" inside the JSON content.
+def test_unrecoverably_malformed_json_for_known_tool_is_reported_broken():
+    # Bad escaping is repaired now, but a structural break (here a missing value)
+    # cannot be, so the call is still reported broken rather than run blindly.
     text = (
         "<use_mcp_tool><tool>file_write</tool><arguments>"
-        '{"path": "ftp.py", "content": "#!/usr/bin/env python3\\n"""Doc"""\\n"}'
+        '{"path": "ftp.py", "content": }'
         "</arguments></use_mcp_tool>"
     )
     found = extract_text_tool_calls(text, TOOLS)
     assert found.calls == []
     assert found.broken == ["file_write"]
+
+
+def test_unescaped_windows_path_backslashes_are_recovered():
+    # A local model routinely emits a raw Windows path, so the JSON has lone
+    # backslashes (\U, \c, \D...) that strict json.loads rejects. The call must
+    # still run rather than be shown to the user or looped as broken.
+    text = (
+        "<use_mcp_tool><server>OpenJarvis-Travail</server><tool>file_write</tool>"
+        '<arguments>{"path": "C:\\Users\\casim\\Documents\\projet.py", '
+        '"content": "ok"}</arguments></use_mcp_tool>'
+    )
+    found = extract_text_tool_calls(text, TOOLS)
+    assert found.broken == []
+    assert [c["name"] for c in found.calls] == ["file_write"]
+    assert json.loads(found.calls[0]["arguments"]) == {
+        "path": r"C:\Users\casim\Documents\projet.py",
+        "content": "ok",
+    }
+
+
+def test_valid_json_escapes_survive_the_backslash_repair():
+    # The repair must not corrupt legitimately escaped backslashes/newlines.
+    text = (
+        "<use_mcp_tool><tool>file_write</tool><arguments>"
+        '{"path": "C:\\\\Users\\\\a.txt", "content": "line1\\nline2"}'
+        "</arguments></use_mcp_tool>"
+    )
+    found = extract_text_tool_calls(text, TOOLS)
+    assert json.loads(found.calls[0]["arguments"]) == {
+        "path": r"C:\Users\a.txt",
+        "content": "line1\nline2",
+    }
+
+
+def test_unescaped_quotes_and_newlines_in_content_are_recovered():
+    # A local model writing code into file_write leaves quotes and newlines raw.
+    # The repair must escape them without mistaking a ``":"`` inside the code for
+    # the end of the value.
+    text = (
+        "<use_mcp_tool><tool>file_write</tool><arguments>"
+        '{"path": "a.py", "content": "if __name__ == "__main__":\n'
+        '    print("hi")\n"}'
+        "</arguments></use_mcp_tool>"
+    )
+    found = extract_text_tool_calls(text, TOOLS)
+    assert found.broken == []
+    assert json.loads(found.calls[0]["arguments"]) == {
+        "path": "a.py",
+        "content": 'if __name__ == "__main__":\n    print("hi")\n',
+    }
+
+
+def test_unescaped_quotes_around_a_shell_arg_are_recovered():
+    text = (
+        "<use_mcp_tool><tool>file_write</tool><arguments>"
+        '{"path": "p", "content": "code "C:\\Users\\me""}'
+        "</arguments></use_mcp_tool>"
+    )
+    found = extract_text_tool_calls(text, TOOLS)
+    assert found.broken == []
+    assert json.loads(found.calls[0]["arguments"])["content"] == r'code "C:\Users\me"'
 
 
 def test_unknown_tools_and_plain_text_are_left_alone():
@@ -111,7 +173,9 @@ def test_orchestrator_asks_model_to_redo_a_broken_text_call():
             return ToolResult(tool_name="file_write", content="écrit", success=True)
 
     replies = iter([
-        {"content": '<tool_call>{"name": "file_write", "arguments": {"content": "a"""b"}}</tool_call>'},
+        # Structurally broken (missing value) -> cannot be repaired, so the
+        # orchestrator must ask the model to redo it rather than run it.
+        {"content": '<tool_call>{"name": "file_write", "arguments": {"path": }}</tool_call>'},
         {"content": "", "tool_calls": [
             {"id": "c1", "name": "file_write", "arguments": '{"path": "a.py", "content": "x"}'}
         ]},

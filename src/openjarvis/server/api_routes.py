@@ -1003,7 +1003,8 @@ async def transcribe_speech(request: Request):
         raise HTTPException(status_code=400, detail="Missing 'file' field")
 
     audio_bytes = await audio_file.read()
-    language = form.get("language")
+    speech_config = getattr(getattr(request.app.state, "config", None), "speech", None)
+    language = form.get("language") or getattr(speech_config, "language", "")
 
     # Detect format from filename
     filename = getattr(audio_file, "filename", "audio.wav")

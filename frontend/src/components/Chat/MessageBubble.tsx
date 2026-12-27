@@ -144,6 +144,9 @@ export function MessageBubble({ message, isLive = false }: Props) {
             wordBreak: 'break-word',
           }}
         >
+          {message.attachmentNames?.map((name, index) => (
+            <div key={index} className="mb-1 text-xs" dir="auto">📎 {name}</div>
+          ))}
           {message.content}
         </div>
       </div>

@@ -51,6 +51,11 @@ class SystemPromptBuilder:
         self._frozen_prefix: Optional[str] = None
         self._frozen_sections: Optional[list[PromptSection]] = None
 
+    def invalidate(self) -> None:
+        """Reload persona files on the next prompt."""
+        self._frozen_sections = None
+        self._frozen_prefix = None
+
     def build(self) -> str:
         if self._frozen_prefix is None:
             self._frozen_prefix = self._build_frozen_prefix()

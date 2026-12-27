@@ -4,7 +4,8 @@ import { timeZoneHeaders } from './timezone';
 
 export interface ChatRequest {
   model: string;
-  messages: Array<{ role: string; content: string }>;
+  messages: Array<{ role: string; content: string; images?: string[] }>;
+  local_attachments?: boolean;
   stream: true;
   temperature?: number;
   max_tokens?: number;
@@ -23,7 +24,8 @@ export async function* streamChat(
   });
 
   if (!response.ok) {
-    throw new Error(`Chat request failed: ${response.status}`);
+    const error = await response.json().catch(() => null);
+    throw new Error(typeof error?.detail === 'string' ? error.detail : 'Échec du chat (' + response.status + ').');
   }
 
   const reader = response.body!.getReader();

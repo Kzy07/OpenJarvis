@@ -7,7 +7,10 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import App from './App';
 import { initApiBase } from './lib/api';
 import { initAnalytics } from './lib/analytics';
+import { initFrench } from './lib/i18n-fr';
 import './index.css';
+
+initFrench();
 
 function applyTheme() {
   try {

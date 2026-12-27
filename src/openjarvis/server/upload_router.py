@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+from pathlib import Path
 import logging
 import uuid
 from typing import List, Optional
@@ -125,6 +127,36 @@ class IngestResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
+
+
+@router.post("/preview")
+async def preview_file(file: UploadFile = File(...)):
+    """Extract chat context without adding a document to the knowledge store."""
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in _ALLOWED_EXTENSIONS:
+        raise HTTPException(415, "Formats acceptés : TXT, MD, CSV, PDF, DOCX.")
+    limit = 10 * 1024 * 1024
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(413, "Taille maximale d’un document : 10 Mo.")
+    try:
+        if ext == ".pdf":
+            text = await asyncio.to_thread(_extract_text_from_pdf, data)
+        elif ext == ".docx":
+            text = await asyncio.to_thread(_extract_text_from_docx, data)
+        else:
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = data.decode("cp1252")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, "Impossible de lire ce document.") from exc
+    text = text.strip()
+    if not text or "\x00" in text:
+        raise HTTPException(422, "Aucun texte lisible. Pour un document scanné, joins une photo.")
+    return {"text": text[:8000], "truncated": len(text) > 8000}
 
 
 @router.post("/ingest", response_model=IngestResponse)

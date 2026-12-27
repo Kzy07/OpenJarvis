@@ -40,7 +40,9 @@ export function useSpeech() {
       recorder.start();
       mediaRecorderRef.current = recorder;
       setState('recording');
-    } catch (err) {
+    } catch {
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
       setError('Microphone access denied');
       setState('idle');
     }

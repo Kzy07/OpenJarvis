@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { Send, Square, Paperclip, Search } from 'lucide-react';
+import { Send, Square, Paperclip, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore, generateId } from '../../lib/store';
 import { streamChat, streamResearch } from '../../lib/sse';
@@ -12,6 +12,11 @@ import {
 } from '../../lib/chat-telemetry';
 import { MicButton } from './MicButton';
 import { useSpeech } from '../../hooks/useSpeech';
+import {
+  attachmentAccept,
+  prepareChatAttachments,
+  type PreparedAttachments,
+} from '../../lib/chat-attachments';
 import type {
   ChatMessage,
   MessageTelemetry,
@@ -81,6 +86,10 @@ function useResearchCorpusSync(enabled: boolean): {
 
 export function InputArea() {
   const [input, setInput] = useState('');
+  const [files, setFiles] = useState<File[]>([]);
+  const [preparingFiles, setPreparingFiles] = useState(false);
+  const filePicker = useRef<HTMLInputElement>(null);
+  const attachmentContexts = useRef(new Map<string, PreparedAttachments>());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -89,7 +98,15 @@ export function InputArea() {
   const selectedModel = useAppStore((s) => s.selectedModel);
   const streamState = useAppStore((s) => s.streamState);
   const messages = useAppStore((s) => s.messages);
+  const hasAttachments = files.length > 0 || messages.some((message) => message.attachmentNames?.length);
+  const canSend = Boolean(selectedModel || hasAttachments);
+  const serverModel = useAppStore((s) => s.serverInfo?.model);
+  const preferredAttachmentModel = 'orcarouter/Qwen3.8-27B-Uncensored:latest';
+  const localAttachmentModel = selectedModel === 'qwen3.5:2b' || selectedModel === preferredAttachmentModel
+    ? selectedModel
+    : serverModel === preferredAttachmentModel ? preferredAttachmentModel : 'qwen3.5:2b';
   const speechEnabled = useAppStore((s) => s.settings.speechEnabled);
+  useEffect(() => setFiles([]), [activeId]);
   const maxTokens = useAppStore((s) => s.settings.maxTokens);
   const temperature = useAppStore((s) => s.settings.temperature);
   const createConversation = useAppStore((s) => s.createConversation);
@@ -172,34 +189,64 @@ export function InputArea() {
   }, [resetStream]);
 
   const sendMessage = useCallback(async () => {
-    const content = input.trim();
-    if (!content || streamState.isStreaming) return;
-    if (!selectedModel) {
+    const content = input.trim() || (files.length ? 'Décris ou résume les pièces jointes.' : '');
+    if (!content || streamState.isStreaming || preparingFiles || modelLoading) return;
+    if (deepResearch && hasAttachments) {
+      toast.error('Désactive Deep Research pour utiliser les pièces jointes.');
+      return;
+    }
+    const requestModel = hasAttachments ? localAttachmentModel : selectedModel;
+    if (!requestModel) {
       toast.error('Pick a model first (⌘K)');
       return;
     }
 
+    let prepared: PreparedAttachments | undefined;
+    if (files.length) {
+      setPreparingFiles(true);
+      try {
+        prepared = await prepareChatAttachments(files);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Impossible de préparer les fichiers.');
+        return;
+      } finally {
+        setPreparingFiles(false);
+      }
+      if (useAppStore.getState().activeId !== activeId) return;
+    }
     setInput('');
+    setFiles([]);
 
     let convId = activeId;
     if (!convId) {
-      convId = createConversation(selectedModel);
+      convId = createConversation(requestModel);
     }
 
     const userMsg: ChatMessage = {
       id: generateId(),
       role: 'user',
       content,
+      attachmentNames: files.length ? files.map((file) => file.name) : undefined,
       timestamp: Date.now(),
     };
+    if (prepared) attachmentContexts.current.set(convId, prepared);
     addMessage(convId, userMsg);
 
     // Build API messages before adding assistant placeholder
     const currentMessages = useAppStore.getState().messages;
-    const apiMessages = currentMessages.map((m) => ({
-      role: m.role,
-      content: m.content,
+    const lastAttached = currentMessages.reduce((last, message, index) => message.attachmentNames?.length ? index : last, -1);
+    const attachmentContext = attachmentContexts.current.get(convId);
+    const apiMessages = currentMessages.map((message, index) => ({
+      role: message.role,
+      content: index === lastAttached && attachmentContext?.text
+        ? 'Voici le texte extrait des documents joints. Utilise ce texte pour répondre à la demande.\n\n' +
+          attachmentContext.text + '\n\nDemande : ' + message.content
+        : message.content,
+      images: index === lastAttached ? attachmentContext?.images : undefined,
     }));
+    if (lastAttached !== -1 && !attachmentContext) {
+      toast.info('Pour reparler de ces fichiers, joins-les de nouveau.');
+    }
 
     const assistantMsg: ChatMessage = {
       id: generateId(),
@@ -376,7 +423,10 @@ export function InputArea() {
         }
       } else {
       for await (const sseEvent of streamChat(
-        { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens },
+        {
+          model: requestModel, messages: apiMessages, stream: true, temperature,
+          max_tokens: maxTokens, local_attachments: hasAttachments || undefined,
+        },
         controller.signal,
       )) {
         const eventName = sseEvent.event;
@@ -475,16 +525,16 @@ export function InputArea() {
       }
       const totalMs = Date.now() - startTime;
       const appState = useAppStore.getState();
-      const selectedOwner = appState.models.find((m) => m.id === selectedModel)?.owned_by;
+      const selectedOwner = appState.models.find((m) => m.id === requestModel)?.owned_by;
       const engineLabel = resolveChatEngine({
         routedEngine,
         serverEngine: appState.serverInfo?.engine,
-        selectedModel,
+        selectedModel: requestModel,
         selectedOwner,
       });
       const telemetry: MessageTelemetry = {
         engine: engineLabel,
-        model_id: selectedModel,
+        model_id: requestModel,
         total_ms: totalMs,
         ttft_ms: ttftMs,
         tokens_per_sec: usage?.completion_tokens
@@ -541,6 +591,12 @@ export function InputArea() {
     }
   }, [
     input,
+    files,
+    messages,
+    preparingFiles,
+    hasAttachments,
+    localAttachmentModel,
+    modelLoading,
     activeId,
     selectedModel,
     streamState.isStreaming,
@@ -553,6 +609,19 @@ export function InputArea() {
     temperature,
     maxTokens,
   ]);
+
+  const addFiles = (incoming: File[]) => {
+    if (preparingFiles || streamState.isStreaming || !incoming.length) return;
+    const unique = incoming.filter((file) => !files.some((other) =>
+      file.name === other.name && file.size === other.size && file.lastModified === other.lastModified,
+    ));
+    if (unique.length + files.length > 4) {
+      toast.error('Tu peux joindre jusqu’à quatre fichiers par message.');
+      return;
+    }
+    setFiles([...files, ...unique]);
+    if (deepResearch) setDeepResearch(false);
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -595,6 +664,29 @@ export function InputArea() {
           </div>
         )}
       </div>
+      {files.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+          {files.map((file, index) => (
+            <span key={index} className="inline-flex max-w-full items-center gap-1 rounded-lg border border-[var(--color-border)] px-2 py-1">
+              <span className="truncate" title={file.name}>{file.name}</span>
+              <button type="button" aria-label={'Retirer ' + file.name} disabled={preparingFiles}
+                className="cursor-pointer disabled:opacity-50"
+                onClick={() => setFiles((current) => current.filter((_, position) => position !== index))}>
+                <X size={12} />
+              </button>
+            </span>
+          ))}
+          <span style={{ color: 'var(--color-text-tertiary)' }}>
+            {preparingFiles ? 'Préparation…' : localAttachmentModel === preferredAttachmentModel ? 'Analyse locale · Qwen 27B' : 'Analyse locale · Qwen 2B'}
+          </span>
+        </div>
+      )}
+      <input ref={filePicker} type="file" multiple accept={attachmentAccept} hidden
+        onChange={(event) => {
+          addFiles(Array.from(event.currentTarget.files ?? []));
+          event.currentTarget.value = '';
+        }}
+      />
       <div
         className="flex items-center gap-2 rounded-2xl px-4 py-3 transition-shadow"
         style={{
@@ -608,7 +700,14 @@ export function InputArea() {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={selectedModel ? 'Message OpenJarvis...' : 'Pick a model first (⌘K)...'}
+          onPaste={(event) => {
+            const pasted = Array.from(event.clipboardData.files);
+            if (pasted.length) {
+              event.preventDefault();
+              addFiles(pasted);
+            }
+          }}
+          placeholder={canSend ? 'Message OpenJarvis...' : 'Pick a model first (⌘K)...'}
           rows={1}
           className="flex-1 bg-transparent outline-none resize-none text-sm leading-relaxed"
           style={{ color: 'var(--color-text)', maxHeight: '200px' }}
@@ -625,6 +724,13 @@ export function InputArea() {
           </button>
         ) : (
           <div className="flex items-center gap-1">
+            <button type="button" title="Joindre des photos ou des fichiers"
+              aria-label="Joindre des photos ou des fichiers"
+              disabled={preparingFiles || streamState.isStreaming}
+              onClick={() => filePicker.current?.click()}
+              className="p-2 rounded-xl cursor-pointer hover:bg-[var(--color-bg-tertiary)] disabled:opacity-40">
+              <Paperclip size={16} />
+            </button>
             <MicButton
               state={speechState}
               onClick={handleMicClick}
@@ -633,12 +739,12 @@ export function InputArea() {
             />
             <button
               onClick={sendMessage}
-              disabled={streamState.isStreaming || !input.trim() || modelLoading || !selectedModel}
-              title={selectedModel ? 'Send message' : 'Pick a model first (⌘K)'}
+              disabled={streamState.isStreaming || preparingFiles || (!input.trim() && !files.length) || modelLoading || !canSend}
+              title={canSend ? 'Send message' : 'Pick a model first (⌘K)'}
               className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-default"
               style={{
-                background: input.trim() ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
-                color: input.trim() ? 'white' : 'var(--color-text-tertiary)',
+                background: (input.trim() || files.length) ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
+                color: (input.trim() || files.length) ? 'white' : 'var(--color-text-tertiary)',
               }}
             >
               <Send size={16} />

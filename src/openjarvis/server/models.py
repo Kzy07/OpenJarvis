@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 class ChatMessage(BaseModel):
     role: str
     content: str = ""
+    images: Optional[List[str]] = Field(default=None, max_length=4)
     name: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
     tool_call_id: Optional[str] = None
@@ -27,6 +28,7 @@ class ChatCompletionRequest(BaseModel):
     temperature: float = 0.7
     max_tokens: int = 1024
     stream: bool = False
+    local_attachments: bool = False
     tools: Optional[List[Dict[str, Any]]] = None
 
 

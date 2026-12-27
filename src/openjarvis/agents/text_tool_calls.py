@@ -27,6 +27,92 @@ _TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL | re.IGNOR
 # A block that was opened but never closed (model stopped mid-call).
 _UNCLOSED_RE = re.compile(r"<(use_mcp_tool|tool_call)>", re.IGNORECASE)
 
+_VALID_ESCAPE = set('"\\/bfnrtu')
+
+
+def _repair_json(text: str) -> str:
+    """Repair the JSON a local model typically emits for a tool call.
+
+    Small models routinely hand us a tool-call object whose string values hold
+    a Windows path or a chunk of code they never escaped, e.g.::
+
+        {"command": "code "C:\\Users\\me""}
+        {"path": "x.py", "content": "print("hi")
+        more"}
+
+    so ``json.loads`` rejects the whole call and the tool never runs. This walks
+    the text as a lenient JSON reader and rewrites, inside string values only:
+    a lone backslash (invalid escape like ``\\U``) is doubled, a raw newline/tab
+    is escaped, and a double-quote that is not the string's real terminator is
+    escaped. Key vs value state is tracked so a ``":"`` *inside* a value (common
+    in code) is not mistaken for the value's end. Structure the model got right
+    is left untouched; if the result still will not parse, the caller gives up.
+    """
+    out: List[str] = []
+    stack: List[str] = []          # "{" or "[" for each open container
+    expect_key = False             # inside an object, next string is a key
+    in_string = False
+    is_key = False                 # current string is an object key
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if not in_string:
+            out.append(c)
+            if c == "{":
+                stack.append("{")
+                expect_key = True
+            elif c == "[":
+                stack.append("[")
+                expect_key = False
+            elif c in "}]":
+                if stack:
+                    stack.pop()
+                expect_key = stack and stack[-1] == "{"
+            elif c == ",":
+                expect_key = bool(stack) and stack[-1] == "{"
+            elif c == ":":
+                expect_key = False
+            elif c == '"':
+                in_string = True
+                is_key = expect_key
+            i += 1
+            continue
+        # Inside a string value/key.
+        if c == "\\":
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt in _VALID_ESCAPE:
+                out.append(c)
+                out.append(nxt)
+                i += 2
+            else:                                  # lone backslash -> escape it
+                out.append("\\\\")
+                i += 1
+            continue
+        if c == "\n":
+            out.append("\\n"); i += 1; continue
+        if c == "\r":
+            out.append("\\r"); i += 1; continue
+        if c == "\t":
+            out.append("\\t"); i += 1; continue
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            nextc = text[j] if j < n else ""
+            terminator = (nextc == ":") if is_key else (nextc in ",}]" or nextc == "")
+            if terminator:
+                out.append('"')
+                in_string = False
+                if is_key:
+                    expect_key = False
+            else:                                  # literal quote inside string
+                out.append('\\"')
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
 
 @dataclass
 class TextToolCalls:
@@ -43,11 +129,15 @@ def _parse_args(text: str) -> Dict[str, Any] | None:
     fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
     if fence:
         text = fence.group(1)
-    try:
-        value = json.loads(text)
-    except ValueError:
-        return None
-    return value if isinstance(value, dict) else None
+    # Try strict JSON first; if that fails, retry once after repairing the
+    # escaping a local model typically gets wrong (raw paths, quotes, newlines).
+    for candidate in (text, _repair_json(text)):
+        try:
+            value = json.loads(candidate)
+        except ValueError:
+            continue
+        return value if isinstance(value, dict) else None
+    return None
 
 
 def extract_text_tool_calls(content: str, tool_names: Iterable[str]) -> TextToolCalls:
